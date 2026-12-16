@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """weather-station server for the Lab Monitoring dashboard.
 
+URL FOR WEBSITE: https://parolo-federico.github.io/WeatherStation/
+
 Serves  GET /data  ->  {"data": [ {id, position, temperature, humidity,
 luminosity, timestamp}, ... ]}   (same format the dashboard expects).
 
