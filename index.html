@@ -6,72 +6,64 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Workstation monitor</title>
     <link rel="stylesheet" href="styles.css">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
     <script src="main.js" defer></script>
 </head>
 
 <body>
     <div id="page">
         <div id="sidebar">
-            <input type="button" value="≡" id="sidebar-hider">
+            <button type="button" id="sidebar-hider" aria-label="Toggle sidebar">≡</button>
             <div id="left-pane">
-                <header id="title">Lab Monitoring</header>
+                <header class="side-title">Lab Monitoring</header>
 
-                <div id="lab-selection">
-                    <input type="button" value="Example" id="lab-button">
-                </div>
+                <div id="lab-selection"></div>
 
                 <div id="option-pane">
-                    <input type="button" value="Fetch" id="getData">
-                    <label for="address">Insert server address and port:</label>
+                    <button type="button" id="getData">Fetch now</button>
+                    <label for="ip-address">Server address and port</label>
                     <input type="text" name="address" id="ip-address" autocomplete="off">
                 </div>
-
             </div>
         </div>
 
-
-
         <div id="main-pane">
             <div id="header-section">
-                <header id="title">Weather station dashboard</header>
-                <span id="fetch-result">Status: <span id="result"></span></span>
+                <div>
+                    <h1 class="title">Weather station dashboard</h1>
+                    <div id="scope-label">Select a lab</div>
+                </div>
+                <span id="fetch-result" data-state="none"><i class="dot"></i><span id="result">Connecting…</span></span>
             </div>
-            
+            <div id="poll-progress"></div>
 
             <div id="dashboard-content">
                 <div id="left-section">
-
                     <div class="heatmap-container">
-                        <canvas id="heatmap-canvas" width="600" height="400"></canvas>
+                        <canvas id="heatmap-canvas"></canvas>
+                        <div class="legend"><span>5 °C</span><i></i><span>30 °C</span></div>
                     </div>
 
                     <div class="chart-container">
-                        <canvas id="tempChart"></canvas>
+                        <div class="chart-head"><span class="chart-title">Temperature</span><span class="chart-value" id="tempValue">–</span></div>
+                        <div class="chart-box"><canvas id="tempChart"></canvas></div>
                     </div>
                     <div class="chart-container">
-                        <canvas id="humChart"></canvas>
+                        <div class="chart-head"><span class="chart-title">Humidity</span><span class="chart-value" id="humValue">–</span></div>
+                        <div class="chart-box"><canvas id="humChart"></canvas></div>
                     </div>
                     <div class="chart-container">
-                        <canvas id="lumChart"></canvas>
+                        <div class="chart-head"><span class="chart-title">Luminosity</span><span class="chart-value" id="lumValue">–</span></div>
+                        <div class="chart-box"><canvas id="lumChart"></canvas></div>
                     </div>
-
                 </div>
 
                 <div id="workstations-menu">
                     <h3>Workstations</h3>
-                    <div id="workstations-list">
-
-                    </div>
+                    <div id="workstations-list"></div>
                 </div>
             </div>
-
-            <div id="data-section">
-            </div>
-
         </div>
-
-
     </div>
 </body>
 
