@@ -1,377 +1,409 @@
-const SERVER_ADDRESS = "localhost:3000";
-const dataSection = document.querySelector("#data-section");
-const getDataButton = document.querySelector("#getData");
-const addressField = document.querySelector("#ip-address");
-const labsSelection = document.querySelector("#lab-selection");
-const workstationsList = document.querySelector("#workstations-list");
-const sidebarHider = document.querySelector("#sidebar-hider");
-const leftPane = document.querySelector("#left-pane");
-const resultLabel = document.querySelector("#result");
+"use strict";
 
-let data = []; // array that contains parsed json
-let labs = {}; // object that contains a field for every lab with the respective measures
-let currentServerAddress = "";
+const CONFIG = {
+    SERVER: "localhost:3000",   // default address (same as before)
+    POLL_MS: 5000,              // how often the page asks the server for new data
+    TIMEOUT_MS: 4000,           // abort a request that takes longer than this
+    MAX_POINTS: 200,            // max points drawn per chart (latest ones)
+    T_MIN: 5,                  // temperature mapped to green (as in the original)
+    T_MAX: 30,                  // temperature mapped to red (as in the original)
+    LOCAL_FILE: "./Measures/measures.json"
+};
 
-let tempChartInstance = null;
-let humChartInstance = null;
-let lumChartInstance = null;
+const $ = (s) => document.querySelector(s);
+const el = {
+    page: $("#page"), labs: $("#lab-selection"), stations: $("#workstations-list"),
+    addr: $("#ip-address"), fetchBtn: $("#getData"), hider: $("#sidebar-hider"),
+    status: $("#fetch-result"), result: $("#result"), progress: $("#poll-progress"),
+    scope: $("#scope-label"), canvas: $("#heatmap-canvas")
+};
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const METRICS = ["temperature", "humidity", "luminosity"];
 
-let currentSelectedLabSamples = [];
-let currentSelectedStation = null;
+const store = new Map();          // lab -> { samples: [], keys: Set }
+const labButtons = new Map();     // lab -> button
+const stationButtons = new Map(); // station -> button (current lab only)
+let selectedLab = null, selectedStation = null;
+let timer = null, address = "", hasData = false;
 
-let shown = true;
+/* ---------------- Data layer ---------------- */
 
-// prediction of air quality
-
-getDataButton.addEventListener("click", () => {
-    getData(addressField.value);
-});
-
-addressField.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-        getData(addressField.value);
+// Adds only samples not seen before. Returns Map(lab -> Set(changed stations)).
+function ingest(list) {
+    const changed = new Map();
+    for (const s of list) {
+        if (!s || typeof s.position !== "string" || !s.position.includes("-")) continue;
+        const lab = s.position.split("-")[0];
+        let L = store.get(lab);
+        if (!L) store.set(lab, (L = { samples: [], keys: new Set() }));
+        const key = `${s.position}|${s.id}|${s.timestamp}`;
+        if (L.keys.has(key)) continue;
+        L.keys.add(key);
+        L.samples.push(s);
+        if (!changed.has(lab)) changed.set(lab, new Set());
+        changed.get(lab).add(s.position);
     }
-});
-
-sidebarHider.addEventListener('click', () => {
-    if (shown) {
-        leftPane.style.width = "0%";
-        leftPane.style.visibility = "hidden";
-    } else {
-        leftPane.style.visibility = "visible";
-        leftPane.style.width = "100%";
-    }
-    shown = !shown;
-});
-
-async function getData(address) {
-    data = [];
-    labs = {};
-    const url = (!address || address === "")
-        ? `http://${SERVER_ADDRESS}/data`
-        : `http://${address}/data`;
-    if (address === "") addressField.value = SERVER_ADDRESS;
-    currentServerAddress = addressField.value;
-
-    let response;
-
-    try {
-        response = await fetch(url);
-        setFeedbacklabel(0);
-        if (!response.ok) throw new Error(`Request error: ${response.status}`);
-    } catch (err) {
-        setFeedbacklabel(1);
-        alert("Cannot fetch data from specified server");
-        console.warn("Could not fetch from server, fetching local measures.json", err);
-        try {
-            response = await fetch("./Measures/measures.json");
-            if (!response.ok) throw new Error("Could not fetch local file");
-        } catch (err) {
-            alert("Could not load data from server or local file.");
-            setFeedbacklabel(2);
-            console.error(err);
-            return;
-        }
-    }
-
-    try {
-        let json = await response.json();
-        if (json["data"]) {
-            json = json["data"];
-        }
-        //console.log(json);
-
-        if (JSON.stringify(data) === JSON.stringify(json)) {
-            console.log("unnecessary reload, same data");
-            return;
-        }
-
-        dataSection.textContent = '';
-        data = json;
-
-        for (const sample of json) {
-            parseLabsSamples(sample);
-        }
-
-        createLabsSelections();
-
-    } catch (err) {
-        alert("Error parsing data.");
-        console.error("Error:", err);
-    }
+    return changed;
 }
 
-function setFeedbacklabel(status) {
-    if (status === 0) {
-        resultLabel.innerHTML = "Connected to server: " + currentServerAddress;
-    } else if (status === 1) {
-        resultLabel.innerHTML = "Connected to local file";
-    } else if (status === 2) {
-        resultLabel.innerHTML = "No valid data found";
-    } else {
-        resultLabel.innerHTML = "Undefined problem";
-    }
+const byTime = (a, b) => a.timestamp.localeCompare(b.timestamp);
+const stationNum = (p) => parseInt(p.split("-")[1], 10);
 
+function latestByStation(lab) {
+    const latest = new Map();
+    for (const s of store.get(lab)?.samples ?? []) {
+        const cur = latest.get(s.position);
+        if (!cur || s.timestamp >= cur.timestamp) latest.set(s.position, s);
+    }
+    return latest;
 }
 
-function parseLabsSamples(sample) {
-    let lab = sample.position.split("-")[0];
-    // setup array for existing workstation
-    if (!(lab in labs)) {
-        labs[lab] = [];
+// Rows shown in the charts: one station, or the lab mean per timestamp.
+function viewRows() {
+    const L = store.get(selectedLab);
+    if (!L) return [];
+    if (selectedStation) return L.samples.filter((s) => s.position === selectedStation).sort(byTime);
+    const groups = new Map();
+    for (const s of L.samples) {
+        let g = groups.get(s.timestamp);
+        if (!g) groups.set(s.timestamp, (g = { timestamp: s.timestamp, n: 0, temperature: 0, humidity: 0, luminosity: 0 }));
+        g.n++;
+        for (const m of METRICS) g[m] += s[m];
     }
-    labs[lab].push(sample);
-}
-
-function createLabsSelections() {
-    // empty last lab list
-    while (labsSelection.firstChild) {
-        labsSelection.removeChild(labsSelection.lastChild);
-    }
-    const sortedLabs = Object.entries(labs).sort(([a], [b]) =>
-        a.localeCompare(b, undefined, { numeric: true }) // sort labs by number and alphabetic order
-    );
-    // create lab buttons
-    for (const [lab, samples] of sortedLabs) {
-        let labButton = document.createElement("input");
-        labButton.type = "button";
-        labButton.value = lab;
-        labButton.classList.add("lab-button");
-        labButton.addEventListener("click", e => {
-            for (let child of labsSelection.children) {
-                child.classList.remove("selected");
-            }
-            e.target.classList.add("selected");
-            showLabDetails(samples);
-        });
-        labsSelection.appendChild(labButton);
-    }
-}
-
-function showLabDetails(samples) {
-    currentSelectedLabSamples = samples;
-    currentSelectedStation = null;
-
-    // Extract stations ordered by workstation number
-    const stations = [...new Set(samples.map(s => s.position))].sort((a, b) => {
-        const numA = parseInt(a.split("-")[1]);
-        const numB = parseInt(b.split("-")[1]);
-        return numA - numB;
+    return [...groups.values()].sort(byTime).map((g) => {
+        for (const m of METRICS) g[m] /= g.n;
+        return g;
     });
+}
 
-    // Fill workstation menu with data
-    workstationsList.innerHTML = '';
-    for (const station of stations) {
-        let b = document.createElement("button");
-        b.classList.add("station-button");
-        b.innerText = station;
-        b.addEventListener("click", (e) => {
-            for (let b of workstationsList.children) {
-                b.classList.remove("active-station");
+/* ---------------- Polling ---------------- */
+
+const readAddress = () => el.addr.value.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "") || CONFIG.SERVER;
+
+async function fetchJson(url) {
+    const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(CONFIG.TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`Request error: ${res.status}`);
+    const json = await res.json();
+    const list = json.data ?? json;
+    if (!Array.isArray(list)) throw new Error("Unexpected JSON format");
+    return list;
+}
+
+async function poll() {
+    clearTimeout(timer);
+    const addr = readAddress();
+    if (addr !== address) {            // server changed: start from a clean state
+        if (address) resetAll();
+        address = addr;
+        el.addr.value = addr;
+    }
+    try {
+        applyUpdate(ingest(await fetchJson(`http://${address}/data`)));
+        hasData = true;
+        setStatus("live", `Live · ${new Date().toLocaleTimeString()}`);
+    } catch (err) {
+        console.warn("Fetch failed:", err);
+        if (hasData) {
+            setStatus("retry", "Server unreachable, showing last data");
+        } else {
+            try {                       // first load only: fall back to the local file
+                applyUpdate(ingest(await fetchJson(CONFIG.LOCAL_FILE)));
+                hasData = true;
+                setStatus("local", "Local file (server unreachable)");
+            } catch (e2) {
+                console.error(e2);
+                setStatus("none", "No valid data found");
             }
-            b.classList.add("active-station");
-            showStationDetails(station);
-        });
-        workstationsList.appendChild(b);
-    }
-
-    // update charts to show Lab Means
-    updateChartsForLab(samples);
-    // update heatmap
-    drawLabHeatmap(samples);
-}
-
-// getssamples of the selected station and updates every chart
-function showStationDetails(stationName) {
-    currentSelectedStation = stationName;
-    const stationSamples = currentSelectedLabSamples.filter(s => s.position === stationName);
-    updateChartsForStation(stationSamples, stationName);
-}
-
-function getAggregatedData(samples) {
-    const grouped = {};
-    for (const s of samples) {
-        if (!grouped[s.timestamp]) {
-            grouped[s.timestamp] = { tempSum: 0, humSum: 0, lumSum: 0, count: 0 };
         }
-        grouped[s.timestamp].tempSum += s.temperature;
-        grouped[s.timestamp].humSum += s.humidity;
-        grouped[s.timestamp].lumSum += s.luminosity;
-        grouped[s.timestamp].count++;
     }
+    restartProgress();
+    timer = setTimeout(poll, CONFIG.POLL_MS);
+}
 
-    const timestamps = Object.keys(grouped).sort();
-    const temps = [];
-    const hums = [];
-    const lums = [];
+function setStatus(state, text) {
+    el.status.dataset.state = state;
+    el.result.textContent = text;
+}
 
-    // get means of measurements
-    for (const ts of timestamps) {
-        const g = grouped[ts];
-        temps.push(g.tempSum / g.count);
-        hums.push(g.humSum / g.count);
-        lums.push(g.lumSum / g.count);
+function restartProgress() {
+    el.progress.style.setProperty("--poll", CONFIG.POLL_MS + "ms");
+    el.progress.classList.remove("run");
+    void el.progress.offsetWidth;       // restart the CSS animation
+    el.progress.classList.add("run");
+}
+
+function resetAll() {
+    store.clear(); labButtons.clear(); stationButtons.clear();
+    el.labs.replaceChildren(); el.stations.replaceChildren();
+    selectedLab = selectedStation = null;
+    hasData = false; desks = [];
+    renderCharts(); kick();
+}
+
+/* ---------------- UI updates (only what changed) ---------------- */
+
+function applyUpdate(changed) {
+    syncLabs(changed);
+    if (!selectedLab && store.size) {
+        return selectLab([...labButtons.keys()][0]);
     }
-
-    return { timestamps, temps, hums, lums };
+    const set = changed.get(selectedLab);
+    if (set) {
+        syncStations(set);
+        renderCharts();
+        updateDesks(set);
+    }
 }
 
-function updateChartsForLab(samples) {
-    const { timestamps, temps, hums, lums } = getAggregatedData(samples);
-    renderCharts(timestamps, temps, hums, lums, "Lab Mean");
+function syncLabs(changed) {
+    let added = false;
+    for (const lab of store.keys()) {
+        if (!labButtons.has(lab)) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "lab-button";
+            b.textContent = lab;
+            b.addEventListener("click", () => selectLab(lab));
+            labButtons.set(lab, b);
+            added = true;
+        }
+        if (changed.has(lab) && lab !== selectedLab) labButtons.get(lab).classList.add("has-new");
+    }
+    if (added) {
+        const sorted = [...labButtons.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        for (const lab of sorted) el.labs.appendChild(labButtons.get(lab));
+    }
 }
 
-function updateChartsForStation(samples, stationName) {
-    // Already filtered by station, sort by timestamp
-    console.log(stationName);
-    console.log(currentSelectedStation);
-    samples.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-
-    const timestamps = samples.map(s => s.timestamp);
-    const temps = samples.map(s => s.temperature);
-    const hums = samples.map(s => s.humidity);
-    const lums = samples.map(s => s.luminosity);
-
-    renderCharts(timestamps, temps, hums, lums, `Station ${stationName}`);
+function selectLab(lab) {
+    selectedLab = lab;
+    selectedStation = null;
+    for (const [l, b] of labButtons) {
+        b.classList.toggle("selected", l === lab);
+        if (l === lab) b.classList.remove("has-new");
+    }
+    stationButtons.clear();
+    el.stations.replaceChildren();
+    syncStations();
+    renderCharts();
+    resetDesks();
 }
 
-function renderCharts(labels, temps, hums, lums, title) {
-    
-    const TsLabels = labels.map(l => {
-            return l.split(" ")[1] || l;
+function selectStation(name) {
+    selectedStation = selectedStation === name ? null : name;   // click again = back to lab mean
+    for (const [n, b] of stationButtons) b.classList.toggle("active-station", n === selectedStation);
+    renderCharts();
+}
 
+function syncStations(changedSet = new Set()) {
+    const latest = latestByStation(selectedLab);
+    const names = [...latest.keys()].sort((a, b) => stationNum(a) - stationNum(b));
+    let added = false;
+    for (const name of names) {
+        let b = stationButtons.get(name);
+        if (!b) {
+            b = document.createElement("button");
+            b.type = "button";
+            b.className = "station-button";
+            const label = document.createElement("span");
+            label.textContent = name;
+            const temp = document.createElement("span");
+            temp.className = "st-temp";
+            b.append(label, temp);
+            b.addEventListener("click", () => selectStation(name));
+            stationButtons.set(name, b);
+            added = true;
+        }
+        b.lastChild.textContent = latest.get(name).temperature.toFixed(1) + " °C";
+        if (changedSet.has(name) && !reduceMotion) {
+            b.classList.remove("flash");
+            void b.offsetWidth;
+            b.classList.add("flash");
+        }
+    }
+    if (added) for (const n of names) el.stations.appendChild(stationButtons.get(n));
+}
+
+/* ---------------- Charts ---------------- */
+
+const CHARTS = [
+    { id: "tempChart", key: "temperature", color: "#ef4444", unit: " °C", value: "#tempValue" },
+    { id: "humChart", key: "humidity", color: "#3b82f6", unit: " %", value: "#humValue" },
+    { id: "lumChart", key: "luminosity", color: "#f59e0b", unit: "", value: "#lumValue" }
+];
+
+for (const c of CHARTS) {
+    c.node = $(c.value);
+    if (typeof Chart === "undefined") continue;   // Chart.js CDN not reachable
+    c.chart = new Chart(document.getElementById(c.id).getContext("2d"), {
+        type: "line",
+        data: { labels: [], datasets: [{ data: [], borderColor: c.color, backgroundColor: c.color + "22", fill: true, borderWidth: 2, tension: 0.35, pointRadius: 0, pointHoverRadius: 6 }] },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: { duration: reduceMotion ? 0 : 600, easing: "easeOutQuart" },
+            interaction: { mode: "index", intersect: false },
+            plugins: { legend: { display: false } },
+            scales: { x: { ticks: { maxTicksLimit: 8 } }, y: { beginAtZero: false } }
+        }
     });
-
-    updateChart('tempChart', TsLabels, temps, `Temperature (°C) - ${title}`, 'rgb(255, 100,100)');
-    updateChart('humChart', TsLabels, hums, `Humidity (%) - ${title}`, 'rgb(50,150,255)');
-    updateChart('lumChart', TsLabels, lums, `Luminosity - ${title}`, 'rgb(255, 200,100)');
 }
 
-function updateChart(canvasId, labels, data, label, color) {
-    let chartInstance;
-    if (canvasId === 'tempChart') chartInstance = tempChartInstance;
-    if (canvasId === 'humChart') chartInstance = humChartInstance;
-    if (canvasId === 'lumChart') chartInstance = lumChartInstance;
-
-    if (chartInstance) {
-        chartInstance.data.labels = labels;
-        chartInstance.data.datasets[0].data = data;
-        chartInstance.data.datasets[0].label = label;
-        chartInstance.update();
-    } else {
-        const ctx = document.getElementById(canvasId).getContext('2d');
-        const newInstance = new Chart(ctx, {
-            type: 'line',
-            data: {
-                labels: labels,
-                datasets: [{
-                    label: label,
-                    data: data,
-                    borderColor: color,
-                    backgroundColor: "white",
-                    borderWidth: 2,
-                    fill: false,
-                    tension: 0.4, // 0 = straight, >1 = too curved
-                    pointRadius: 2,
-                    pointHoverRadius: 10
-                }]
-            },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                scales: {
-                    x: {
-                        ticks: { maxTicksLimit: 10 }
-                    },
-                    y: {
-                        beginAtZero: false
-                    }
-                }
-            }
-        });
-
-        if (canvasId === 'tempChart') tempChartInstance = newInstance;
-        if (canvasId === 'humChart') humChartInstance = newInstance;
-        if (canvasId === 'lumChart') lumChartInstance = newInstance;
-    }
-}
-
-function drawLabHeatmap(samples) {
-    
-    const canvas = document.getElementById('heatmap-canvas');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-
-    // Find latest temperature for each station
-    const latestTemps = {};
-    const latestTimestamps = {};
-
-    for (const s of samples) {
-        const parts = s.position.split('-');
-        if (parts.length < 2) continue; // wrong format sample
-        const id = Number(parts[1]);
-        
-        // find last temp for every workstation
-        if (!latestTimestamps[id] || s.timestamp > latestTimestamps[id]) {
-            latestTimestamps[id] = s.timestamp;
-            latestTemps[id] = s.temperature;
+function renderCharts() {
+    const rows = viewRows().slice(-CONFIG.MAX_POINTS);
+    el.scope.textContent = !selectedLab ? "Select a lab"
+        : selectedStation ? `Station ${selectedStation}` : `Lab mean · ${selectedLab}`;
+    const labels = rows.map((r) => r.timestamp.split(" ")[1] || r.timestamp);
+    const last = rows[rows.length - 1];
+    for (const c of CHARTS) {
+        if (c.chart) {
+            c.chart.data.labels = labels;
+            c.chart.data.datasets[0].data = rows.map((r) => r[c.key]);
+            c.chart.update();
         }
-    }
-
-    // Clear canvas
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    // Draw Teacher desk (id 0) - or if 0 doesn't exist, we just draw the shape
-    drawDesk(ctx, 0, latestTemps[0], canvas.width / 2 - 35, 50);
-
-    // Draw 5x6 grid (30 student 30 workstations max)
-    const rows = 5;
-    const cols = 6;
-    const startX = 70;
-    const startY = 120;
-    const spacingX = (canvas.width - 200) / (cols - 1);
-    const spacingY = (canvas.height - 150) / (rows - 1);
-
-    let currentId = 1;
-    for (let row = 0; row < rows; row++) {
-        for (let col = 0; col < cols; col++) {
-            const x = startX + col * spacingX;
-            const y = startY + row * spacingY;
-            drawDesk(ctx, currentId, latestTemps[currentId], x, y);
-            currentId++;
-        }
+        tween(c.node, last?.[c.key], c.key === "luminosity" ? 0 : 1, c.unit);
     }
 }
 
-function drawDesk(ctx, id, temp, x, y) {
-    let l = id === 0 ? 35 : 30;
-    let height = id === 0 ? 25 : 20;
-    if (temp !== undefined) {
-        // temp to hue: 19 => 120 (green), 30 => 0 (red)
-        // color chosen based on color circle 
-        let t = (temp - 19) / (30 - 19);
-        t = Math.max(0, Math.min(1, t));
-        const hue = (1 - t) * 120;
+function tween(node, to, dec, unit) {
+    cancelAnimationFrame(node._raf);
+    if (to === undefined) { node.textContent = "–"; node._v = undefined; return; }
+    const from = node._v ?? to;
+    node._v = to;
+    if (reduceMotion || from === to) { node.textContent = to.toFixed(dec) + unit; return; }
+    const t0 = performance.now();
+    const step = (now) => {
+        const p = Math.min(1, (now - t0) / 450);
+        node.textContent = (from + (to - from) * (1 - Math.pow(1 - p, 3))).toFixed(dec) + unit;
+        if (p < 1) node._raf = requestAnimationFrame(step);
+    };
+    node._raf = requestAnimationFrame(step);
+}
 
-        ctx.fillStyle = `hsla(${hue}, 100%, 50%, 0.8)`;
-        // Rectangular workstation
+/* ---------------- Heatmap (canvas, animated) ---------------- */
+
+const W = 600, H = 400, COLS = 6;
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+const ctx = el.canvas.getContext("2d");
+el.canvas.width = W * dpr;
+el.canvas.height = H * dpr;
+
+let desks = [], raf = 0, last = 0;   // desks[id] = { target, shown, t0 (appear start), pulseAt }
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const ease = (p) => 1 - Math.pow(1 - p, 3);
+
+function deskGeom(id) {
+    if (id === 0) return { x: W / 2, y: 48, w: 64, h: 34 };               // teacher desk
+    const i = id - 1;                                                      // 5 rows x 6 columns, ids 1..30
+    return { x: 100 + (i % COLS) * 80, y: 128 + Math.floor(i / COLS) * 58, w: 46, h: 30 };
+}
+
+function tempColor(t, alpha = 0.8) {
+    const k = clamp((t - CONFIG.T_MIN) / (CONFIG.T_MAX - CONFIG.T_MIN), 0, 1);
+    return `hsla(${(1 - k) * 120}, 100%, 50%, ${alpha})`;
+}
+
+// Called when a lab is selected: staggered "wake-up" of all desks.
+function resetDesks() {
+    const now = performance.now();
+    const latest = latestByStation(selectedLab);
+    desks = Array.from({ length: 31 }, (_, id) => {
+        const t = latest.get(`${selectedLab}-${id}`)?.temperature;
+        return { target: t, shown: t, t0: reduceMotion ? 0 : now + id * 30, pulseAt: -1 };
+    });
+    kick();
+}
+
+// Called on every poll that brought new samples for the selected lab.
+function updateDesks(changedSet) {
+    const now = performance.now();
+    const latest = latestByStation(selectedLab);
+    for (const pos of changedSet) {
+        const id = stationNum(pos);
+        const d = desks[id];
+        if (!d) continue;                                  // ids above 30 have no desk in the grid
+        const hadValue = d.target !== undefined;
+        d.target = latest.get(pos).temperature;
+        if (!hadValue || reduceMotion) d.shown = d.target;
+        if (!reduceMotion) d.pulseAt = now;
+    }
+    kick();
+}
+
+function kick() {
+    if (raf) return;
+    last = performance.now();
+    raf = requestAnimationFrame(frame);
+}
+
+function frame(now) {
+    raf = 0;
+    const dt = Math.min((now - last) / 1000, 0.1);
+    last = now;
+    const k = 1 - Math.pow(0.01, dt);                      // frame-rate independent easing
+    let busy = false;
+    for (const d of desks) {
+        if (d.target !== undefined && d.shown !== d.target) {
+            d.shown += (d.target - d.shown) * k;
+            if (Math.abs(d.target - d.shown) < 0.005) d.shown = d.target; else busy = true;
+        }
+        if (now < d.t0 + 450 || now < d.pulseAt + 900) busy = true;
+    }
+    draw(now);
+    if (busy) raf = requestAnimationFrame(frame);
+}
+
+function draw(now) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    desks.forEach((d, id) => {
+        const p = ease(clamp((now - d.t0) / 450, 0, 1));
+        if (p <= 0) return;
+        const { x, y, w, h } = deskGeom(id);
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(0.85 + 0.15 * p, 0.85 + 0.15 * p);
+        ctx.globalAlpha = p;
+
+        const q = (now - d.pulseAt) / 900;                 // pulse ring on fresh data
+        if (q >= 0 && q < 1) {
+            const g = ease(q) * 14;
+            ctx.beginPath();
+            ctx.roundRect(-w / 2 - g, -h / 2 - g, w + 2 * g, h + 2 * g, 6 + g);
+            ctx.strokeStyle = tempColor(d.shown, (1 - q) * 0.8);
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        }
+
         ctx.beginPath();
-        ctx.lineTo(x, y, x + l, y);
-        ctx.lineTo(x + l, y, x + l, y + height);
-        ctx.lineTo(x + l, y + height, x, y + height);
-        ctx.lineTo(x, y + height, x, y);
-        ctx.fill();
-    }
-
-    // Text Label
-    ctx.fillStyle = 'gainsboro';
-    ctx.font = '12px Arial';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(id === 0 ? "Teacher" : id, x + l * 0.5, y - height);
+        ctx.roundRect(-w / 2, -h / 2, w, h, 6);
+        if (d.shown !== undefined) {
+            ctx.fillStyle = tempColor(d.shown);
+            ctx.fill();
+            ctx.fillStyle = "#111";
+            ctx.font = "bold 12px 'Segoe UI', Arial, sans-serif";
+            ctx.fillText(d.shown.toFixed(1), 0, 1);
+        } else {                                            // desk without data yet
+            ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = "#555";
+            ctx.lineWidth = 1;
+            ctx.stroke();
+        }
+        ctx.fillStyle = "gainsboro";
+        ctx.font = "11px 'Segoe UI', Arial, sans-serif";
+        ctx.fillText(id === 0 ? "Teacher" : id, 0, -h / 2 - 9);
+        ctx.restore();
+    });
 }
 
+/* ---------------- Events & start ---------------- */
 
-// Initial fetch
-addressField.value = SERVER_ADDRESS;
-getData(addressField.value);
+el.fetchBtn.addEventListener("click", poll);
+el.addr.addEventListener("keydown", (e) => { if (e.key === "Enter") poll(); });
+el.hider.addEventListener("click", () => el.page.classList.toggle("collapsed"));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+
+el.addr.value = CONFIG.SERVER;
+poll();
